@@ -40,6 +40,7 @@ func newTestSingBoxService(runner openwrt.Runner) *SingBoxService {
 		100,
 		"/etc/sing-box/config.json",
 		"/usr/libexec/lan-mode-vpn-setup",
+		time.Minute,
 	)
 	return NewSingBoxService(client)
 }

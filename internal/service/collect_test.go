@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +14,12 @@ type stepCounterRunner struct {
 	steps []string
 }
 
-func (r *stepCounterRunner) Run(context.Context, string) (string, error) {
+func (r *stepCounterRunner) Run(_ context.Context, script string) (string, error) {
+	// ResolveInterfaceDevice runs before each counters read; keep it a no-op
+	// here so it doesn't consume a step meant for the counters script.
+	if strings.Contains(script, "ubus call") {
+		return "", nil
+	}
 	out := r.steps[r.calls]
 	if r.calls < len(r.steps)-1 {
 		r.calls++
@@ -32,9 +38,9 @@ func TestCollectServiceSampleThroughputComputesRate(t *testing.T) {
 		"1000\n2000\n",
 		"3000\n2500\n",
 	}}
-	client := openwrt.New(runner, time.Second, "/tmp/dhcp.leases", "/proc/net/nf_conntrack", 100, "/etc/sing-box/config.json", "")
+	client := openwrt.New(runner, time.Second, "/tmp/dhcp.leases", "/proc/net/nf_conntrack", 100, "/etc/sing-box/config.json", "", time.Minute)
 	connections := NewConnectionsService(client, "ignoreVpn", "ignoreLanToVpn")
-	collect := NewCollectService(connections, nil, time.Second, "wan")
+	collect := NewCollectService(connections, nil, nil, time.Second, "wan")
 
 	collect.sampleThroughput(context.Background())
 	if sample := collect.CurrentThroughput(); sample.UpdatedAt != "" {
@@ -58,9 +64,9 @@ func TestCollectServiceSampleCPUComputesUsage(t *testing.T) {
 		"cpu  100 0 50 800 10 0 0 0 0 0\n",
 		"cpu  200 0 50 850 10 0 0 0 0 0\n",
 	}}
-	client := openwrt.New(runner, time.Second, "/tmp/dhcp.leases", "/proc/net/nf_conntrack", 100, "/etc/sing-box/config.json", "")
+	client := openwrt.New(runner, time.Second, "/tmp/dhcp.leases", "/proc/net/nf_conntrack", 100, "/etc/sing-box/config.json", "", time.Minute)
 	connections := NewConnectionsService(client, "ignoreVpn", "ignoreLanToVpn")
-	collect := NewCollectService(connections, nil, time.Second, "wan")
+	collect := NewCollectService(connections, nil, nil, time.Second, "wan")
 
 	collect.sampleCPU(context.Background())
 	if usage := collect.CurrentCPUUsagePercent(); usage != 0 {

@@ -1,4 +1,5 @@
 .idea
 
 /openwrt-parser
+/openwrt-parser-arm64.tar.gz
 /web/

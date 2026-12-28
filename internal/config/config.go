@@ -23,18 +23,25 @@ type Config struct {
 	OpenWrtDNSLogLines     int
 	SingBoxConfigPath      string
 	SingBoxApplyCommand    string
+	SingBoxApplyTimeout    time.Duration
 
 	UltunnelConfigsURL string
 	UltunnelPlatform   string
 
 	IgnoreVPNListName       string
 	IgnoreLanToVpnListName  string
+	DirectInterface         string
 	IgnoreVPNInterface      string
 	IgnoreLanToVpnInterface string
 	StatsInterface          string
+	VPNInterface            string
+	VPNGatewayIP            string
+	VPNRoutingMark          string
+	VPNSrcCIDR              string
 
 	CollectInterval time.Duration
 	StaticDir       string
+	MockMode        bool
 }
 
 func envBool(name string, def bool) bool {
@@ -125,6 +132,10 @@ func Load() Config {
 	if singBoxApplyCommand == "" {
 		singBoxApplyCommand = "/usr/libexec/lan-mode-vpn-setup"
 	}
+	// lan-mode-vpn-setup resolves every ignoreVpn domain and reloads PBR,
+	// dnsmasq and the firewall; with many rules this routinely takes minutes
+	// on constrained hardware, well past a typical command timeout.
+	singBoxApplyTimeoutSeconds := envInt("APP_SINGBOX_APPLY_TIMEOUT_SECONDS", 240)
 
 	ultunnelConfigsURL := strings.TrimSpace(os.Getenv("APP_ULTUNNEL_CONFIGS_URL"))
 	if ultunnelConfigsURL == "" {
@@ -150,14 +161,21 @@ func Load() Config {
 		OpenWrtDNSLogLines:      envInt("APP_OPENWRT_DNS_LOG_LINES", 4000),
 		SingBoxConfigPath:       singBoxConfigPath,
 		SingBoxApplyCommand:     singBoxApplyCommand,
+		SingBoxApplyTimeout:     time.Duration(singBoxApplyTimeoutSeconds) * time.Second,
 		UltunnelConfigsURL:      ultunnelConfigsURL,
 		UltunnelPlatform:        ultunnelPlatform,
 		IgnoreVPNListName:       ignoreVPN,
 		IgnoreLanToVpnListName:  ignoreClient,
+		DirectInterface:         directInterface,
 		IgnoreVPNInterface:      ignoreVPNInterface,
 		IgnoreLanToVpnInterface: ignoreClientInterface,
 		StatsInterface:          statsInterface,
+		VPNInterface:            strings.TrimSpace(os.Getenv("APP_VPN_INTERFACE")),
+		VPNGatewayIP:            strings.TrimSpace(os.Getenv("APP_VPN_GATEWAY_IP")),
+		VPNRoutingMark:          strings.TrimSpace(os.Getenv("APP_VPN_ROUTING_MARK")),
+		VPNSrcCIDR:              strings.TrimSpace(os.Getenv("APP_VPN_SRC_CIDR")),
 		CollectInterval:         time.Duration(collectSeconds) * time.Second,
 		StaticDir:               staticDir,
+		MockMode:                envBool("APP_MOCK_MODE", false),
 	}
 }

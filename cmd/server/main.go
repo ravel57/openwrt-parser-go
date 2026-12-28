@@ -53,18 +53,34 @@ func main() {
 		cfg.OpenWrtDNSLogLines,
 		cfg.SingBoxConfigPath,
 		cfg.SingBoxApplyCommand,
+		cfg.SingBoxApplyTimeout,
 		openwrt.ListSpec{Name: cfg.IgnoreVPNListName, Kind: openwrt.ListKindDestination, Interface: cfg.IgnoreVPNInterface},
 		openwrt.ListSpec{Name: cfg.IgnoreLanToVpnListName, Kind: openwrt.ListKindSource, Interface: cfg.IgnoreLanToVpnInterface},
 	)
 	defer ow.Close()
 
 	connectionsSvc := service.NewConnectionsService(ow, cfg.IgnoreVPNListName, cfg.IgnoreLanToVpnListName)
-	collectSvc := service.NewCollectService(connectionsSvc, pg, cfg.CollectInterval, cfg.StatsInterface)
-	singBoxSvc := service.NewSingBoxService(ow)
+	topologySvc := service.NewTopologyService(ow, pg, service.TopologyConfig{
+		IgnoreVPNListName:       cfg.IgnoreVPNListName,
+		IgnoreLanToVpnListName:  cfg.IgnoreLanToVpnListName,
+		IgnoreVPNInterface:      cfg.IgnoreVPNInterface,
+		IgnoreLanToVpnInterface: cfg.IgnoreLanToVpnInterface,
+		DirectInterface:         cfg.DirectInterface,
+		VPNInterface:            cfg.VPNInterface,
+		VPNGatewayIP:            cfg.VPNGatewayIP,
+		VPNRoutingMark:          cfg.VPNRoutingMark,
+		VPNSrcCIDR:              cfg.VPNSrcCIDR,
+	})
+	topologySvc.StartHealthMonitor(ctx, cfg.MockMode)
+	collectSvc := service.NewCollectService(connectionsSvc, topologySvc, pg, cfg.CollectInterval, cfg.StatsInterface)
+	singBoxSvc := service.NewSingBoxService(ow, pg)
 	remoteConfigSvc := service.NewRemoteConfigService(pg, singBoxSvc, cfg.UltunnelConfigsURL, cfg.UltunnelPlatform)
 	statsSvc := service.NewStatsService(connectionsSvc, singBoxSvc, remoteConfigSvc, collectSvc, pg, cfg.IgnoreVPNListName, cfg.IgnoreLanToVpnListName)
 
-	go collectSvc.Run(ctx)
+	if !cfg.MockMode {
+		go topologySvc.ReconcileDeviceControls(ctx)
+		go collectSvc.Run(ctx)
+	}
 
 	h := httpapi.NewHandler(
 		connectionsSvc,
@@ -72,14 +88,16 @@ func main() {
 		singBoxSvc,
 		remoteConfigSvc,
 		statsSvc,
+		topologySvc,
 		cfg.StaticDir,
 		cfg.IgnoreVPNListName,
 		cfg.IgnoreLanToVpnListName,
 		cfg.CollectInterval,
+		cfg.MockMode,
 	)
 	handler := cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"*"},
-		AllowedMethods:   []string{"GET", "POST", "DELETE", "OPTIONS"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
 		AllowCredentials: false,
 		MaxAge:           300,

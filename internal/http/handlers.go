@@ -3,12 +3,15 @@ package httpapi
 import (
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"openwrt-parser-go/internal/domain"
 	"openwrt-parser-go/internal/service"
 
 	"github.com/go-chi/chi/v5"
@@ -21,10 +24,12 @@ type Handler struct {
 	singBox                *service.SingBoxService
 	remoteConfig           *service.RemoteConfigService
 	stats                  *service.StatsService
+	topology               *service.TopologyService
 	staticDir              string
 	ignoreVPNListName      string
 	ignoreLanToVpnListName string
 	statsPushInterval      time.Duration
+	mockMode               bool
 }
 
 func NewHandler(
@@ -33,10 +38,12 @@ func NewHandler(
 	singBox *service.SingBoxService,
 	remoteConfig *service.RemoteConfigService,
 	stats *service.StatsService,
+	topology *service.TopologyService,
 	staticDir string,
 	ignoreVPNListName string,
 	ignoreLanToVpnListName string,
 	statsPushInterval time.Duration,
+	mockMode bool,
 ) *Handler {
 	return &Handler{
 		connections:            connections,
@@ -44,10 +51,12 @@ func NewHandler(
 		singBox:                singBox,
 		remoteConfig:           remoteConfig,
 		stats:                  stats,
+		topology:               topology,
 		staticDir:              staticDir,
 		ignoreVPNListName:      ignoreVPNListName,
 		ignoreLanToVpnListName: ignoreLanToVpnListName,
 		statsPushInterval:      statsPushInterval,
+		mockMode:               mockMode,
 	}
 }
 
@@ -78,12 +87,24 @@ func (h *Handler) Router() http.Handler {
 		r.Delete("/address-lists/{listName}", h.deleteAddressList)
 		r.Get("/sing-box/config", h.getSingBoxConfig)
 		r.Post("/sing-box/config", h.postSingBoxConfig)
+		r.Get("/sing-box/blocked", h.getSingBoxBlocked)
+		r.Post("/sing-box/blocked", h.postSingBoxBlocked)
+		r.Put("/sing-box/blocked/{id}", h.putSingBoxBlocked)
+		r.Delete("/sing-box/blocked/{id}", h.deleteSingBoxBlocked)
 		r.Get("/remote-configs/secret-key", h.getRemoteConfigSecretKey)
 		r.Post("/remote-configs/secret-key", h.postRemoteConfigSecretKey)
 		r.Get("/remote-configs/servers", h.getRemoteConfigServers)
 		r.Post("/remote-configs/apply", h.postRemoteConfigApply)
 		r.Get("/stats", h.getStats)
 		r.Get("/stats/ws", h.getStatsWS)
+		r.Get("/topology", h.getTopology)
+		r.Get("/topology/ws", h.getTopologyWS)
+		r.Put("/topology/node-meta", h.putTopologyNodeMeta)
+		r.Delete("/topology/layout", h.deleteTopologyLayout)
+		r.Post("/topology/device-control", h.postTopologyDeviceControl)
+		r.Post("/topology/device-reset", h.postTopologyDeviceReset)
+		r.Post("/topology/ping", h.postTopologyPing)
+		r.Get("/topology/device-history", h.getTopologyDeviceHistory)
 	})
 
 	// Frontend (как в Spring: "/" -> index, + /js/**, /css/**, /favicon.ico)
@@ -163,6 +184,96 @@ func (h *Handler) postSingBoxConfig(w http.ResponseWriter, r *http.Request) {
 		"path":       status.Path,
 		"size":       status.Size,
 		"running":    status.Running,
+	})
+}
+
+func (h *Handler) getSingBoxBlocked(w http.ResponseWriter, r *http.Request) {
+	items, err := h.singBox.ListBlocked(r.Context(), r.URL.Query().Get("find"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+type singBoxAddBlockedReq struct {
+	Destination string `json:"destination"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	Comment     string `json:"comment,omitempty"`
+}
+
+func (h *Handler) postSingBoxBlocked(w http.ResponseWriter, r *http.Request) {
+	var req singBoxAddBlockedReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	items, applyRes, err := h.singBox.AddBlocked(r.Context(), req.Destination, enabled, req.Comment)
+	if err != nil {
+		log.Printf("POST /api/v1/sing-box/blocked failed (%q, enabled=%v): %v", req.Destination, enabled, err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"items":      items,
+		"applied":    applyRes.Applied,
+		"configured": applyRes.Configured,
+		"running":    applyRes.Running,
+	})
+}
+
+type singBoxUpdateBlockedReq struct {
+	Enabled bool    `json:"enabled"`
+	Comment *string `json:"comment,omitempty"`
+}
+
+func (h *Handler) putSingBoxBlocked(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid id"})
+		return
+	}
+	var req singBoxUpdateBlockedReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	item, applyRes, err := h.singBox.UpdateBlocked(r.Context(), id, req.Enabled, req.Comment)
+	if err != nil {
+		log.Printf("PUT /api/v1/sing-box/blocked/%d failed: %v", id, err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"item":       item,
+		"applied":    applyRes.Applied,
+		"configured": applyRes.Configured,
+		"running":    applyRes.Running,
+	})
+}
+
+func (h *Handler) deleteSingBoxBlocked(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid id"})
+		return
+	}
+	applyRes, err := h.singBox.DeleteBlocked(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"applied":    applyRes.Applied,
+		"configured": applyRes.Configured,
+		"running":    applyRes.Running,
 	})
 }
 
@@ -342,7 +453,14 @@ func (h *Handler) postDNS(w http.ResponseWriter, r *http.Request) {
 	dns := r.URL.Query().Get("dns")
 	enabled := r.URL.Query().Get("enabled") == "true"
 
+	if h.mockMode && h.topology != nil {
+		h.topology.SetMockIgnoreDNS(dns, enabled)
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+
 	if err := h.connections.PostDnsToIgnoreList(r.Context(), dns, enabled); err != nil {
+		log.Printf("POST /api/v1/dns failed (%q, enabled=%v): %v", dns, enabled, err)
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
@@ -384,7 +502,13 @@ func (h *Handler) postIgnoreLanToVpn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	enabled := enabledStr == "true" || enabledStr == "1"
+	if h.mockMode && h.topology != nil {
+		h.topology.SetMockIgnoreLan(ip, enabled)
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	if err := h.connections.PostIpToIgnoreLanToVpn(r.Context(), ip, enabled); err != nil {
+		log.Printf("POST /api/v1/ignore-lan-to-vpn failed (%q, enabled=%v): %v", ip, enabled, err)
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
@@ -435,4 +559,207 @@ func (h *Handler) deleteAddressList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (h *Handler) getTopology(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	window := strings.TrimSpace(q.Get("window"))
+	if window == "" {
+		window = "live"
+	}
+	var bucketTS int64
+	if raw := strings.TrimSpace(q.Get("bucketTs")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			bucketTS = v
+		}
+	}
+	mock := h.mockMode || q.Get("mock") == "true" || q.Get("mock") == "1"
+
+	res, err := h.topology.GetTopology(r.Context(), service.TopologyQuery{
+		Window:   window,
+		BucketTS: bucketTS,
+		Mock:     mock,
+	})
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (h *Handler) putTopologyNodeMeta(w http.ResponseWriter, r *http.Request) {
+	var meta domain.NodeMeta
+	if err := json.NewDecoder(r.Body).Decode(&meta); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid json"})
+		return
+	}
+	meta.ID = strings.TrimSpace(meta.ID)
+	if meta.ID == "" {
+		writeJSON(w, 400, map[string]any{"error": "id is required"})
+		return
+	}
+	if err := h.topology.SaveNodeMeta(r.Context(), meta); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (h *Handler) deleteTopologyLayout(w http.ResponseWriter, r *http.Request) {
+	if err := h.topology.ResetLayout(r.Context()); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (h *Handler) getTopologyWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := statsWSUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	q := r.URL.Query()
+	window := strings.TrimSpace(q.Get("window"))
+	if window == "" {
+		window = "live"
+	}
+	var bucketTS int64
+	if raw := strings.TrimSpace(q.Get("bucketTs")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			bucketTS = v
+		}
+	}
+	mock := h.mockMode || q.Get("mock") == "true" || q.Get("mock") == "1"
+
+	ctx := r.Context()
+	sendSnap := func() bool {
+		res, err := h.topology.GetTopology(ctx, service.TopologyQuery{
+			Window:   window,
+			BucketTS: bucketTS,
+			Mock:     mock,
+		})
+		if err != nil {
+			_ = conn.WriteJSON(map[string]any{"error": err.Error()})
+			return true
+		}
+		return conn.WriteJSON(res) == nil
+	}
+
+	if !sendSnap() {
+		return
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-closed:
+			return
+		case <-ticker.C:
+			if !sendSnap() {
+				return
+			}
+		}
+	}
+}
+
+type deviceControlReq struct {
+	IP             string `json:"ip"`
+	Paused         *bool  `json:"paused,omitempty"`
+	SpeedLimitMbps *int   `json:"speedLimitMbps,omitempty"`
+}
+
+func (h *Handler) postTopologyDeviceControl(w http.ResponseWriter, r *http.Request) {
+	var req deviceControlReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(req.IP) == "" {
+		writeJSON(w, 400, map[string]any{"error": "ip is required"})
+		return
+	}
+	if err := h.topology.SetDeviceControl(r.Context(), req.IP, req.Paused, req.SpeedLimitMbps, h.mockMode); err != nil {
+		log.Printf("POST /api/v1/topology/device-control failed (ip=%q): %v", req.IP, err)
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+type deviceResetReq struct {
+	IP string `json:"ip"`
+}
+
+func (h *Handler) postTopologyDeviceReset(w http.ResponseWriter, r *http.Request) {
+	var req deviceResetReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid json"})
+		return
+	}
+	ip := strings.TrimSpace(req.IP)
+	if ip == "" {
+		writeJSON(w, 400, map[string]any{"error": "ip is required"})
+		return
+	}
+	deleted, err := h.topology.ResetDevice(r.Context(), ip, h.mockMode)
+	if err != nil {
+		log.Printf("POST /api/v1/topology/device-reset failed (ip=%q): %v", ip, err)
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":      true,
+		"ip":      ip,
+		"deleted": deleted,
+	})
+}
+
+type pingReq struct {
+	Target       string `json:"target"`
+	RoutingTable string `json:"routingTable,omitempty"`
+}
+
+func (h *Handler) postTopologyPing(w http.ResponseWriter, r *http.Request) {
+	var req pingReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid json"})
+		return
+	}
+	res, err := h.topology.PingTarget(r.Context(), req.Target, req.RoutingTable, h.mockMode)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (h *Handler) getTopologyDeviceHistory(w http.ResponseWriter, r *http.Request) {
+	ip := strings.TrimSpace(r.URL.Query().Get("ip"))
+	if ip == "" {
+		writeJSON(w, 400, map[string]any{"error": "ip is required"})
+		return
+	}
+	mock := h.mockMode || r.URL.Query().Get("mock") == "true" || r.URL.Query().Get("mock") == "1"
+	res, err := h.topology.GetDeviceHistory(r.Context(), ip, mock)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
 }

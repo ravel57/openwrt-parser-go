@@ -7,18 +7,36 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
+	"openwrt-parser-go/internal/domain"
 	"openwrt-parser-go/internal/openwrt"
 )
 
 const MaxSingBoxConfigSize int64 = 1024 * 1024
 
-type SingBoxService struct {
-	openwrt *openwrt.Client
+type SingBoxStore interface {
+	SettingsStore
+	ListSingBoxBlocked(ctx context.Context, find string) ([]domain.SingBoxBlockedDestination, error)
+	GetSingBoxBlockedByID(ctx context.Context, id int64) (domain.SingBoxBlockedDestination, bool, error)
+	UpsertSingBoxBlocked(ctx context.Context, destination, kind string, enabled bool, comment string) (domain.SingBoxBlockedDestination, error)
+	UpdateSingBoxBlocked(ctx context.Context, id int64, enabled bool, comment *string) (domain.SingBoxBlockedDestination, error)
+	DeleteSingBoxBlocked(ctx context.Context, id int64) error
+	DeleteSingBoxBlockedByDestination(ctx context.Context, destination string) error
 }
 
-func NewSingBoxService(client *openwrt.Client) *SingBoxService {
-	return &SingBoxService{openwrt: client}
+type SingBoxService struct {
+	openwrt *openwrt.Client
+	store   SingBoxStore
+	blockMu sync.Mutex
+}
+
+func NewSingBoxService(client *openwrt.Client, stores ...SingBoxStore) *SingBoxService {
+	var store SingBoxStore
+	if len(stores) > 0 {
+		store = stores[0]
+	}
+	return &SingBoxService{openwrt: client, store: store}
 }
 
 func (s *SingBoxService) Status(ctx context.Context) (openwrt.SingBoxStatus, error) {
@@ -49,5 +67,46 @@ func (s *SingBoxService) Install(ctx context.Context, contents []byte) (openwrt.
 		return openwrt.SingBoxStatus{}, fmt.Errorf("invalid JSON: %w", err)
 	}
 
-	return s.openwrt.InstallSingBoxConfig(ctx, contents)
+	s.blockMu.Lock()
+	defer s.blockMu.Unlock()
+
+	enabledBlocked := s.enabledBlocked(ctx)
+	if len(enabledBlocked) == 0 {
+		status, err := s.openwrt.InstallSingBoxConfig(ctx, contents)
+		if err != nil {
+			return openwrt.SingBoxStatus{}, err
+		}
+		s.clearBaseConfigCache(ctx)
+		return status, nil
+	}
+
+	patched, err := PatchSingBoxConfigWithBlocks(contents, enabledBlocked, false)
+	if err != nil {
+		return openwrt.SingBoxStatus{}, err
+	}
+
+	status, err := s.openwrt.InstallSingBoxConfig(ctx, patched)
+	if err != nil && isUnknownActionFieldErr(err) {
+		patched, err = PatchSingBoxConfigWithBlocks(contents, enabledBlocked, true)
+		if err != nil {
+			return openwrt.SingBoxStatus{}, err
+		}
+		status, err = s.openwrt.InstallSingBoxConfig(ctx, patched)
+	}
+	if err != nil {
+		return openwrt.SingBoxStatus{}, err
+	}
+
+	// If the apply helper (e.g. lan-mode-vpn-setup) rewrote config.json on disk,
+	// re-inject the blocked destinations into the resulting config and reload.
+	if live, ok, readErr := s.openwrt.ReadSingBoxConfig(ctx); readErr == nil && ok {
+		if sha256Hex(live) != sha256Hex(patched) {
+			if reStatus, reErr := s.applyBlocksToBaseLocked(ctx, live, enabledBlocked); reErr == nil {
+				return reStatus, nil
+			}
+		}
+	}
+
+	s.saveBaseConfigCache(ctx, contents, patched)
+	return status, nil
 }

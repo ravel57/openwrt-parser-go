@@ -136,7 +136,7 @@ func (s *ConnectionsService) GetBySrc(ctx context.Context, srcIP string) ([]doma
 func (s *ConnectionsService) PostDnsToIgnoreList(ctx context.Context, domains string, enabled bool) error {
 	s.addressListMu.Lock()
 	defer s.addressListMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	requested := openwrt.SplitDomainsCSV(domains)
@@ -303,7 +303,7 @@ func (s *ConnectionsService) GetIgnoreLanToVpn(ctx context.Context, find string)
 func (s *ConnectionsService) PostIpToIgnoreLanToVpn(ctx context.Context, ip string, enabled bool) error {
 	s.addressListMu.Lock()
 	defer s.addressListMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	ip = strings.TrimSpace(ip)
@@ -379,7 +379,7 @@ func (s *ConnectionsService) GetAddressList(ctx context.Context, listName, find 
 func (s *ConnectionsService) SetAddressListItem(ctx context.Context, listName, address string, enabled bool) error {
 	s.addressListMu.Lock()
 	defer s.addressListMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	address = strings.TrimSpace(address)
@@ -422,7 +422,7 @@ func (s *ConnectionsService) SetAddressListItem(ctx context.Context, listName, a
 func (s *ConnectionsService) DeleteAddressListItem(ctx context.Context, listName, address string) error {
 	s.addressListMu.Lock()
 	defer s.addressListMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	address = strings.TrimSpace(address)

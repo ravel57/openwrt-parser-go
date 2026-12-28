@@ -35,15 +35,17 @@ type Client struct {
 	dnsLogLines         int
 	singBoxConfigPath   string
 	singBoxApplyCommand string
+	singBoxApplyTimeout time.Duration
 	specs               map[string]ListSpec
 	dnsMu               sync.RWMutex
 	dnsByIP             map[string]string
 	dnsNames            map[string]struct{}
 	applyMu             sync.Mutex
 	singBoxMu           sync.Mutex
+	controlMu           sync.Mutex
 }
 
-func New(runner Runner, timeout time.Duration, dhcpLeasesPath, conntrackPath string, dnsLogLines int, singBoxConfigPath, singBoxApplyCommand string, specs ...ListSpec) *Client {
+func New(runner Runner, timeout time.Duration, dhcpLeasesPath, conntrackPath string, dnsLogLines int, singBoxConfigPath, singBoxApplyCommand string, singBoxApplyTimeout time.Duration, specs ...ListSpec) *Client {
 	m := make(map[string]ListSpec, len(specs))
 	for _, s := range specs {
 		m[s.Name] = s
@@ -56,6 +58,7 @@ func New(runner Runner, timeout time.Duration, dhcpLeasesPath, conntrackPath str
 		dnsLogLines:         dnsLogLines,
 		singBoxConfigPath:   singBoxConfigPath,
 		singBoxApplyCommand: singBoxApplyCommand,
+		singBoxApplyTimeout: singBoxApplyTimeout,
 		specs:               m,
 		dnsByIP:             map[string]string{},
 		dnsNames:            map[string]struct{}{},
@@ -63,6 +66,17 @@ func New(runner Runner, timeout time.Duration, dhcpLeasesPath, conntrackPath str
 }
 
 func (c *Client) Close() error { return c.runner.Close() }
+
+type runnerAddrProvider interface {
+	Addr() string
+}
+
+func (c *Client) Addr() string {
+	if p, ok := c.runner.(runnerAddrProvider); ok {
+		return p.Addr()
+	}
+	return ""
+}
 
 func (c *Client) run(ctx context.Context, script string) (string, error) {
 	if _, ok := ctx.Deadline(); !ok {
@@ -139,7 +153,7 @@ func (c *Client) InstallSingBoxConfig(ctx context.Context, contents []byte) (Sin
 	c.singBoxMu.Lock()
 	defer c.singBoxMu.Unlock()
 	if _, ok := ctx.Deadline(); !ok {
-		applyTimeout := c.timeout
+		applyTimeout := c.singBoxApplyTimeout
 		if applyTimeout < 60*time.Second {
 			applyTimeout = 60 * time.Second
 		}
@@ -204,6 +218,177 @@ func (c *Client) InstallSingBoxConfig(ctx context.Context, contents []byte) (Sin
 		return SingBoxStatus{}, err
 	}
 	return c.SingBoxStatus(ctx)
+}
+
+// ReadSingBoxConfig reads the currently installed sing-box JSON config from
+// the router. Returns (nil, false, nil) when the config file does not exist or is empty.
+func (c *Client) ReadSingBoxConfig(ctx context.Context) ([]byte, bool, error) {
+	path := c.singBoxConfigPath
+	if path == "" {
+		return nil, false, errors.New("sing-box config path is not configured")
+	}
+
+	script := strings.Join([]string{
+		"config=" + shellQuote(path),
+		"if [ ! -s \"$config\" ]; then printf '__OPENWRT_PARSER_MISSING__\\n'; exit 0; fi",
+		"cat \"$config\"",
+	}, "\n")
+	out, err := c.run(ctx, script)
+	if err != nil {
+		return nil, false, err
+	}
+	if strings.TrimSpace(out) == "__OPENWRT_PARSER_MISSING__" {
+		return nil, false, nil
+	}
+	return []byte(out), true, nil
+}
+
+// ReloadSingBoxConfig validates and atomically updates the sing-box config and
+// reloads sing-box. If sing-box is running directly off the configured path, it
+// uses /etc/init.d/sing-box restart and verifies the process PID changed; if
+// init.d/sing-box did not reload it (or sing-box is running a generated runtime
+// config managed by singBoxApplyCommand such as lan-mode-vpn-setup), it falls
+// back to singBoxApplyCommand so the updated rules always take effect.
+func (c *Client) ReloadSingBoxConfig(ctx context.Context, contents []byte) (SingBoxStatus, error) {
+	path := c.singBoxConfigPath
+	if path == "" {
+		return SingBoxStatus{}, errors.New("sing-box config path is not configured")
+	}
+
+	c.singBoxMu.Lock()
+	defer c.singBoxMu.Unlock()
+	if _, ok := ctx.Deadline(); !ok {
+		reloadTimeout := c.singBoxApplyTimeout
+		if reloadTimeout < 60*time.Second {
+			reloadTimeout = 60 * time.Second
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, reloadTimeout)
+		defer cancel()
+	}
+
+	script := strings.Join([]string{
+		"set -eu",
+		"config=" + shellQuote(path),
+		"apply_command=" + shellQuote(c.singBoxApplyCommand),
+		"tmp=\"${config}.rule.$$\"",
+		"rollback=\"${config}.rule-rollback.$$\"",
+		"apply_log=\"/tmp/openwrt-parser-sing-box-reload.$$\"",
+		"had_old=0",
+		"cleanup() { rm -f \"$tmp\" \"$rollback\" \"$apply_log\"; }",
+		"trap cleanup EXIT INT TERM",
+		"mkdir -p \"$(dirname \"$config\")\"",
+		"cat > \"$tmp\"",
+		"chmod 600 \"$tmp\"",
+		"command -v sing-box >/dev/null 2>&1 || { echo 'sing-box is not installed' >&2; exit 1; }",
+		"sing-box check -c \"$tmp\"",
+		"if [ -f \"$config\" ]; then cp -p \"$config\" \"$rollback\"; had_old=1; fi",
+		"mv \"$tmp\" \"$config\"",
+		"chmod 600 \"$config\"",
+		"old_pid=$(pidof sing-box 2>/dev/null || true)",
+		"running_cfg=\"\"",
+		"if [ -n \"$old_pid\" ]; then",
+		"  first_pid=$(echo \"$old_pid\" | awk '{print $1}')",
+		"  if [ -r \"/proc/$first_pid/cmdline\" ]; then",
+		"    running_cfg=$(tr '\\0' '\\n' < \"/proc/$first_pid/cmdline\" | awk 'prev==\"-c\" || prev==\"--config\" { print; exit } { prev=$0 }')",
+		"  fi",
+		"fi",
+		"set +e",
+		"restarted=0",
+		"apply_rc=1",
+		"if [ -x /etc/init.d/sing-box ] && { [ -z \"$running_cfg\" ] || [ \"$running_cfg\" = \"$config\" ]; }; then",
+		"  /etc/init.d/sing-box restart >\"$apply_log\" 2>&1",
+		"  apply_rc=$?",
+		"  if [ \"$apply_rc\" -eq 0 ]; then",
+		"    attempts=0",
+		"    while [ \"$attempts\" -lt 5 ]; do",
+		"      new_pid=$(pidof sing-box 2>/dev/null || true)",
+		"      if [ -n \"$new_pid\" ] && [ \"$new_pid\" != \"$old_pid\" ]; then restarted=1; break; fi",
+		"      attempts=$((attempts + 1))",
+		"      sleep 1",
+		"    done",
+		"  fi",
+		"fi",
+		"if [ \"$restarted\" -eq 0 ] && [ -n \"$apply_command\" ] && [ -x \"$apply_command\" ]; then",
+		"  \"$apply_command\" \"$config\" >\"$apply_log\" 2>&1",
+		"  apply_rc=$?",
+		"  if [ \"$apply_rc\" -eq 0 ]; then",
+		"    attempts=0",
+		"    while [ \"$attempts\" -lt 5 ] && ! pidof sing-box >/dev/null 2>&1; do attempts=$((attempts + 1)); sleep 1; done",
+		"    if pidof sing-box >/dev/null 2>&1; then restarted=1; fi",
+		"  fi",
+		"fi",
+		"if [ \"$restarted\" -eq 0 ]; then",
+		"  echo 'sing-box did not restart with the updated configuration' >>\"$apply_log\"",
+		"  apply_rc=1",
+		"fi",
+		"set -e",
+		"if [ \"$apply_rc\" -ne 0 ]; then",
+		"  cat \"$apply_log\" >&2",
+		"  if [ \"$had_old\" -eq 1 ]; then",
+		"    cp -p \"$rollback\" \"$config\"",
+		"    if [ -n \"$apply_command\" ] && [ -x \"$apply_command\" ]; then \"$apply_command\" \"$config\" >/dev/null 2>&1 || true; else /etc/init.d/sing-box restart >/dev/null 2>&1 || true; fi",
+		"  fi",
+		"  exit \"$apply_rc\"",
+		"fi",
+	}, "\n")
+
+	if _, err := c.runInput(ctx, script, contents); err != nil {
+		return SingBoxStatus{}, err
+	}
+	return c.SingBoxStatus(ctx)
+}
+
+// FlushConntrackDestinations removes existing conntrack entries for the given
+// destination domains or IPs so newly applied sing-box block rules drop open
+// TCP/QUIC sessions right away.
+func (c *Client) FlushConntrackDestinations(ctx context.Context, destinations []string) {
+	if len(destinations) == 0 {
+		return
+	}
+	cmds := []string{
+		"command -v conntrack >/dev/null 2>&1 || exit 0",
+		"ips_file=/tmp/openwrt-parser-block-ips.$$",
+		"trap 'rm -f \"$ips_file\"' EXIT",
+		": > \"$ips_file\"",
+	}
+	for _, dst := range destinations {
+		dst = strings.TrimSpace(dst)
+		if dst == "" {
+			continue
+		}
+		if parsed := net.ParseIP(dst); parsed != nil && parsed.To4() != nil {
+			cmds = append(cmds, "echo "+shellQuote(parsed.String())+" >> \"$ips_file\"")
+		} else if !strings.Contains(dst, "/") {
+			cmds = append(cmds, "resolveip -4 "+shellQuote(strings.TrimPrefix(dst, "*."))+" >> \"$ips_file\" 2>/dev/null || true")
+		}
+	}
+	cmds = append(cmds,
+		"awk '/^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ { print }' \"$ips_file\" | sort -u | while read -r ip; do",
+		"  [ -n \"$ip\" ] && conntrack -D -d \"$ip\" >/dev/null 2>&1 || true",
+		"done",
+	)
+	_, _ = c.run(ctx, strings.Join(cmds, "\n"))
+}
+
+// ResolveInterfaceDevice resolves a UCI logical network interface name (e.g.
+// "wan") to the actual network device backing it (e.g. "eth1", "pppoe-wan"),
+// since /sys/class/net is keyed by device name, not the UCI logical name,
+// and they are frequently different on OpenWrt. Falls back to the logical
+// name itself when ubus/jq aren't available or the lookup fails, so this is
+// always safe to call even for an already-literal device name.
+func (c *Client) ResolveInterfaceDevice(ctx context.Context, logical string) string {
+	logical = strings.TrimSpace(logical)
+	if logical == "" {
+		return logical
+	}
+	script := "ubus call network.interface." + shellQuote(logical) +
+		" status 2>/dev/null | jq -r '.l3_device // .device // empty' 2>/dev/null"
+	out, err := c.run(ctx, script)
+	if device := strings.TrimSpace(out); err == nil && device != "" {
+		return device
+	}
+	return logical
 }
 
 func (c *Client) InterfaceCounters(ctx context.Context, iface string) (rxBytes, txBytes int64, err error) {
@@ -330,8 +515,12 @@ func parseDNSLog(text string) (map[string]string, map[string]struct{}) {
 		return name
 	}
 
+	pendingAlias := ""
+	pendingTarget := ""
+
 	for _, line := range strings.Split(text, "\n") {
 		fields := strings.Fields(line)
+		matchedReply := false
 		for i := 0; i < len(fields); i++ {
 			token := strings.ToLower(fields[i])
 
@@ -339,10 +528,18 @@ func parseDNSLog(text string) (map[string]string, map[string]struct{}) {
 			// dnsmasq later returns a CNAME. Recording queries prevents the
 			// original hostname from being lost in favour of the final CDN name.
 			if strings.HasPrefix(token, "query[") && strings.HasSuffix(token, "]") && i+1 < len(fields) {
+				pendingAlias = ""
+				pendingTarget = ""
 				queryType := strings.TrimSuffix(strings.TrimPrefix(token, "query["), "]")
 				if queryType != "ptr" {
 					addName(fields[i+1])
 				}
+				continue
+			}
+
+			if token == "forwarded" {
+				pendingAlias = ""
+				pendingTarget = ""
 				continue
 			}
 
@@ -353,20 +550,46 @@ func parseDNSLog(text string) (map[string]string, map[string]struct{}) {
 				continue
 			}
 
+			matchedReply = true
 			name := addName(fields[i+1])
 			if name == "" {
 				continue
 			}
 
-			ip := strings.Trim(strings.TrimSpace(fields[i+3]), "[],")
-			parsed := net.ParseIP(ip)
+			val := strings.Trim(strings.TrimSpace(fields[i+3]), "[],")
+			if strings.EqualFold(val, "<cname>") {
+				if pendingAlias == "" {
+					pendingAlias = name
+				}
+				pendingTarget = ""
+				break
+			}
+
+			parsed := net.ParseIP(val)
 			if parsed == nil {
+				pendingAlias = ""
+				pendingTarget = ""
 				continue
+			}
+
+			effectiveName := name
+			if pendingAlias != "" {
+				if pendingTarget == "" || pendingTarget == name {
+					effectiveName = pendingAlias
+					pendingTarget = name
+				} else {
+					pendingAlias = ""
+					pendingTarget = ""
+				}
 			}
 
 			// Keep IPv4 and IPv6 associations. IPv6 may be disabled in PBR,
 			// but retaining it is still useful for displaying observed domains.
-			byIP[ip] = name
+			byIP[val] = effectiveName
+		}
+		if !matchedReply && strings.TrimSpace(line) != "" {
+			pendingAlias = ""
+			pendingTarget = ""
 		}
 	}
 	return byIP, names

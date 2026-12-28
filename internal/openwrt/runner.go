@@ -128,4 +128,6 @@ func (r *SSHRunner) RunInput(ctx context.Context, script string, input []byte) (
 		return string(res.out), nil
 	}
 }
+func (r *SSHRunner) Addr() string { return r.addr }
+
 func (r *SSHRunner) Close() error { return nil }

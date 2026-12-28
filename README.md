@@ -163,6 +163,26 @@ Generic address-list API added:
 - `DELETE /api/v1/address-lists/{listName}?address=example.com`
 - `GET /api/v1/sing-box/config`
 - `POST /api/v1/sing-box/config` as `multipart/form-data`, file field `config`
+- `GET /api/v1/sing-box/blocked?find=...`
+- `POST /api/v1/sing-box/blocked` with JSON `{ "destination": "ads.example.com", "enabled": true, "comment": "" }`
+- `PUT /api/v1/sing-box/blocked/{id}` with JSON `{ "enabled": false }`
+- `DELETE /api/v1/sing-box/blocked/{id}`
+- `GET /api/v1/topology?window=live|15m|1h|24h&bucketTs=&mock=true`
+- `GET /api/v1/topology/ws` (WebSocket live topology push)
+- `PUT /api/v1/topology/node-meta`
+- `DELETE /api/v1/topology/layout`
+- `POST /api/v1/topology/device-control` (`{ "ip": "...", "paused": true, "speedLimitMbps": 20 }`)
+- `POST /api/v1/topology/device-reset` (`{ "ip": "..." }` — reverts router rules and deletes all DB data for the device)
+- `POST /api/v1/topology/ping` (`{ "target": "1.1.1.1", "routingTable": "" }`)
+- `GET /api/v1/topology/device-history?ip=...`
+
+For per-connection byte and live speed metrics on the Network Map, ensure conntrack accounting is enabled on OpenWrt:
+
+```sh
+sysctl -w net.netfilter.nf_conntrack_acct=1
+```
+
+Optional topology environment variables: `APP_VPN_INTERFACE` (override auto-detected TUN/WG/sing-box interface), `APP_VPN_GATEWAY_IP`, `APP_VPN_ROUTING_MARK`, `APP_VPN_SRC_CIDR`, `APP_MOCK_MODE=true`.
 
 Only lists configured through `APP_IGNORE_VPN_LIST` and `APP_IGNORE_LAN_TO_VPN_LIST` are accepted.
 

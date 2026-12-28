@@ -17,7 +17,7 @@ func (r scriptedRunner) RunInput(context.Context, string, []byte) (string, error
 func (r scriptedRunner) Close() error { return nil }
 
 func newTestClient(runner Runner) *Client {
-	return New(runner, time.Second, "/tmp/dhcp.leases", "/proc/net/nf_conntrack", 100, "/etc/sing-box/config.json", "")
+	return New(runner, time.Second, "/tmp/dhcp.leases", "/proc/net/nf_conntrack", 100, "/etc/sing-box/config.json", "", time.Minute)
 }
 
 func TestInterfaceCountersParsesBytes(t *testing.T) {
@@ -36,6 +36,20 @@ func TestInterfaceCountersRejectsEmptyInterface(t *testing.T) {
 	client := newTestClient(scriptedRunner{output: ""})
 	if _, _, err := client.InterfaceCounters(context.Background(), "  "); err == nil {
 		t.Fatal("expected error for empty interface name")
+	}
+}
+
+func TestResolveInterfaceDeviceUsesUbusOutput(t *testing.T) {
+	client := newTestClient(scriptedRunner{output: "eth1\n"})
+	if got := client.ResolveInterfaceDevice(context.Background(), "wan"); got != "eth1" {
+		t.Fatalf("expected eth1, got %q", got)
+	}
+}
+
+func TestResolveInterfaceDeviceFallsBackToLogicalName(t *testing.T) {
+	client := newTestClient(scriptedRunner{output: ""})
+	if got := client.ResolveInterfaceDevice(context.Background(), "wan"); got != "wan" {
+		t.Fatalf("expected fallback to logical name, got %q", got)
 	}
 }
 

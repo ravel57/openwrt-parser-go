@@ -12,6 +12,7 @@ import (
 
 type CollectService struct {
 	connections    *ConnectionsService
+	topology       *TopologyService
 	repo           *storage.Sqlite
 	interval       time.Duration
 	statsInterface string
@@ -35,8 +36,8 @@ type ThroughputSample struct {
 	UpdatedAt           string  `json:"updatedAt"`
 }
 
-func NewCollectService(connections *ConnectionsService, repo *storage.Sqlite, interval time.Duration, statsInterface string) *CollectService {
-	return &CollectService{connections: connections, repo: repo, interval: interval, statsInterface: statsInterface}
+func NewCollectService(connections *ConnectionsService, topology *TopologyService, repo *storage.Sqlite, interval time.Duration, statsInterface string) *CollectService {
+	return &CollectService{connections: connections, topology: topology, repo: repo, interval: interval, statsInterface: statsInterface}
 }
 
 // CurrentThroughput returns the most recently sampled interface rate. It is
@@ -51,7 +52,8 @@ func (c *CollectService) sampleThroughput(ctx context.Context) {
 	if strings.TrimSpace(c.statsInterface) == "" {
 		return
 	}
-	rx, tx, err := c.connections.ow.InterfaceCounters(ctx, c.statsInterface)
+	device := c.connections.ow.ResolveInterfaceDevice(ctx, c.statsInterface)
+	rx, tx, err := c.connections.ow.InterfaceCounters(ctx, device)
 	if err != nil {
 		return
 	}
@@ -179,6 +181,9 @@ func (c *CollectService) Run(ctx context.Context) {
 
 			_ = c.repo.UpsertDomainCounts(ctx, domainCounts)
 			_ = c.repo.UpsertDstCounts(ctx, dstCounts)
+			if c.topology != nil {
+				_ = c.topology.RecordSnapshot(ctx)
+			}
 		}
 	}
 }
